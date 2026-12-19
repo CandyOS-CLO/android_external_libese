@@ -50,18 +50,27 @@ public class KMKeyParametersBuilder {
         return KMIntegerTag.instance(KMType.UINT_TAG, key, intPtr);
     }
 
+    private byte[] toBytes(long value) {
+        return new byte[] {
+            (byte) (value >> 56),
+            (byte) (value >> 48),
+            (byte) (value >> 40),
+            (byte) (value >> 32),
+            (byte) (value >> 24),
+            (byte) (value >> 16),
+            (byte) (value >> 8),
+            (byte) value
+        };
+    }
+
+    private short ulongTag(short key, long value) {
+        byte[] longVal = toBytes(value);
+        short longPtr = KMInteger.uint_64(longVal, (short) 0);
+        return KMIntegerTag.instance(KMType.ULONG_TAG, key, longPtr);
+    }
+
     private short dateTag(short key, long value) {
-        byte[] longVal =
-                new byte[] {
-                    (byte) (value >> 56),
-                    (byte) (value >> 48),
-                    (byte) (value >> 40),
-                    (byte) (value >> 32),
-                    (byte) (value >> 24),
-                    (byte) (value >> 16),
-                    (byte) (value >> 8),
-                    (byte) value
-                };
+        byte[] longVal = toBytes(value);
         short longPtr = KMInteger.uint_64(longVal, (short) 0);
         return KMIntegerTag.instance(KMType.DATE_TAG, key, longPtr);
     }
@@ -85,6 +94,16 @@ public class KMKeyParametersBuilder {
         return this;
     }
 
+    public KMKeyParametersBuilder earlyBootOnly() {
+        mKeyParameters.put("early_boot_only", boolTag(KMType.EARLY_BOOT_ONLY));
+        return this;
+    }
+
+    public KMKeyParametersBuilder rollbackResistance() {
+        mKeyParameters.put("rollback_resistance", boolTag(KMType.ROLLBACK_RESISTANCE));
+        return this;
+    }
+
     public KMKeyParametersBuilder algorithm(byte value) {
         mKeyParameters.put("algorithm", enumTag(KMType.ALGORITHM, value));
         return this;
@@ -100,8 +119,24 @@ public class KMKeyParametersBuilder {
         return this;
     }
 
+    public KMKeyParametersBuilder ecCurve(byte value) {
+        mKeyParameters.put("eccurve", enumTag(KMType.ECCURVE, value));
+        return this;
+    }
+
     public KMKeyParametersBuilder nonce(byte[] nonce) {
         mKeyParameters.put("nonce", byteTag(KMType.NONCE, nonce));
+        return this;
+    }
+
+    public KMKeyParametersBuilder attestationChallenge(byte[] value) {
+        mKeyParameters.put("attestation_challenge", byteTag(KMType.ATTESTATION_CHALLENGE, value));
+        return this;
+    }
+
+    public KMKeyParametersBuilder attestationApplicationId(byte[] value) {
+        mKeyParameters.put(
+                "attestation_application_id", byteTag(KMType.ATTESTATION_APPLICATION_ID, value));
         return this;
     }
 
@@ -132,6 +167,37 @@ public class KMKeyParametersBuilder {
 
     public KMKeyParametersBuilder blockMode(byte[] values) {
         mKeyParameters.put("block_mode", enumArrayTag(KMType.BLOCK_MODE, values));
+        return this;
+    }
+
+    public KMKeyParametersBuilder digest(byte[] values) {
+        mKeyParameters.put("digest", enumArrayTag(KMType.DIGEST, values));
+        return this;
+    }
+
+    public KMKeyParametersBuilder mgfDigest(byte[] values) {
+        mKeyParameters.put("mgf_digest", enumArrayTag(KMType.RSA_OAEP_MGF_DIGEST, values));
+        return this;
+    }
+
+    public KMKeyParametersBuilder publicExponent(long value) {
+        mKeyParameters.put("public_exponent", ulongTag(KMType.RSA_PUBLIC_EXPONENT, value));
+        return this;
+    }
+
+    public KMKeyParametersBuilder deviceUniqueAttestation() {
+        mKeyParameters.put("device_unique_attestation", boolTag(KMType.DEVICE_UNIQUE_ATTESTATION));
+        return this;
+    }
+
+    public KMKeyParametersBuilder minSecBetweenOps(int value) {
+        mKeyParameters.put("min_sec_between_ops", integerTag(KMType.MIN_SEC_BETWEEN_OPS, value));
+        return this;
+    }
+
+    public KMKeyParametersBuilder trustedUserPresenceRequired() {
+        mKeyParameters.put(
+                "trusted_user_presence_required", boolTag(KMType.TRUSTED_USER_PRESENCE_REQUIRED));
         return this;
     }
 

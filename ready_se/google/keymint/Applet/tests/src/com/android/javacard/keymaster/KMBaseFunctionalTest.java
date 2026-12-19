@@ -19,6 +19,7 @@ import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
+import static org.junit.Assert.fail;
 
 import com.android.javacard.seprovider.KMJCardSimulator;
 
@@ -28,10 +29,12 @@ import com.licel.jcardsim.utils.AIDUtil;
 import javacard.framework.AID;
 import javacard.framework.Util;
 
-import org.junit.BeforeClass;
+import org.junit.After;
+import org.junit.Before;
 
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
+import java.util.HexFormat;
 
 import javax.smartcardio.CommandAPDU;
 import javax.smartcardio.ResponseAPDU;
@@ -42,38 +45,78 @@ import javax.smartcardio.ResponseAPDU;
  */
 public class KMBaseFunctionalTest {
 
-    /** Constant field used as P1 parameter in the APDU for KeyMint4.0 */
-    private static final byte APDU_KM4_P1 = 0x70;
+    /** Constant field used as P1 parameter in the APDU for KeyMint3.0 */
+    private static final byte APDU_KM3_P1 = 0x60;
 
     private static final String KEYMINT_APPLET_AID = "A00000006203020C010101";
-    private static final byte KEYMINT_CMD_APDU_START = 0x20;
+    private static final int SW_NO_ERROR = 0x9000;
+    protected static final byte KEYMINT_CMD_APDU_START = 0x20;
     private static final byte INS_GENERATE_KEY_CMD = KEYMINT_CMD_APDU_START + 1; // 0x21
+    private static final byte INS_IMPORT_KEY_CMD = KEYMINT_CMD_APDU_START + 2; // 0x22
     private static final byte INS_BEGIN_OPERATION_CMD = KEYMINT_CMD_APDU_START + 16; // 0x30
     private static final byte INS_UPDATE_OPERATION_CMD = KEYMINT_CMD_APDU_START + 17; // 0x31
     private static final byte INS_FINISH_OPERATION_CMD = KEYMINT_CMD_APDU_START + 18; // 0x32
+    protected static final byte INS_DEVICE_LOCKED_CMD = KEYMINT_CMD_APDU_START + 20; // 0x34
+    protected static final byte INS_DESTROY_ATT_IDS_CMD = KEYMINT_CMD_APDU_START + 11; // 0x2B
 
     /**
      * The {@code CardSimulator} instance used to manage the applet lifecycle (installation and
      * deletion) and to transmit APDU commands to the applet within the JCardSim environment.
      */
-    private static CardSimulator mSimulator;
+    protected CardSimulator mSimulator;
 
     /** The {@code KMEncoder} instance used to Encode the data into CBOR format. */
-    private static KMEncoder mEncoder;
+    protected KMEncoder mEncoder;
 
     /** The {@code KMDecoder} instance used to parse the CBOR data. */
-    private static KMDecoder mDecoder;
+    protected KMDecoder mDecoder;
+
+    protected MockSEProvider mMockProvider;
 
     /** P1 field in the APDU. */
-    private static byte mP1;
+    protected byte mP1;
 
-    @BeforeClass
-    public static void setup() {
+    @Before
+    public void setUp() {
         mSimulator = new CardSimulator();
+        // Inject the MockSEProvider instance into the factory. This mock instance will be
+        // retrieved and used by the Applet constructor (e.g., KM3Applet, KM4Applet) when
+        // mSimulator.installApplet() is called below.
+        mMockProvider = new MockSEProvider();
+        KMSEProviderFactory.setInstanceForTesting(mMockProvider);
+
+        byte[] aidBytes = HexFormat.of().parseHex(KEYMINT_APPLET_AID);
+        byte aidLength = (byte) aidBytes.length;
+
+        // Installs the applet into the simulator with GlobalPlatform-compliant
+        // parameters.
+        // The install parameters follow the LV (Length-Value) format:
+        // [Li][AID][Lc][ControlInfo][La][AppletData]
+        // - Li: Instance AID Length
+        // - Lc: Control Info Length (0x00 for this installation)
+        // - La: Applet Data Length (0x00 for this installation)
+
+        // Total length = 1 (Li) + aidLen + 1 (Lc) + 1 (La)
+        short totalLen = (short) (1 + aidLength + 1 + 1);
+        ByteBuffer inputParamBytes = ByteBuffer.allocate(totalLen);
+
+        // Construction of the Installation Parameters (LV pairs)
+        inputParamBytes.put(aidLength); // Li: Length of Instance AID
+        inputParamBytes.put(aidBytes); // Instance AID bytes
+        inputParamBytes.put((byte) 0); // Lc: Length of Control Info (Empty)
+        inputParamBytes.put((byte) 0); // La: Length of Applet Data (Empty)
+
         AID appletAID = AIDUtil.create(KEYMINT_APPLET_AID);
-        mSimulator.installApplet(appletAID, KM4Applet.class);
+
+        mSimulator.installApplet(
+                appletAID,
+                KM3Applet.class,
+                inputParamBytes.array(),
+                (short) 0,
+                (byte) inputParamBytes.capacity());
+
         mSimulator.selectApplet(appletAID);
-        mP1 = APDU_KM4_P1;
+        mP1 = APDU_KM3_P1;
 
         mEncoder = new KMEncoder();
         mDecoder = new KMDecoder();
@@ -82,6 +125,11 @@ public class KMBaseFunctionalTest {
                         mSimulator, new KMJCardSimulator(), mEncoder, mDecoder, mP1);
         appletInitializer.provisionKeyMintApplet();
         appletInitializer.transitionKeyMintToReady();
+    }
+
+    @After
+    public void tearDown() {
+        KMSEProviderFactory.setInstanceForTesting(null);
     }
 
     /**
@@ -250,6 +298,67 @@ public class KMBaseFunctionalTest {
         return builder.build();
     }
 
+    public short buildAsymmetricOperationParams(byte padding, byte digest, byte mgfDigest) {
+        KMKeyParametersBuilder builder =
+                new KMKeyParametersBuilder()
+                        .padding(new byte[] {padding})
+                        .digest(new byte[] {digest});
+        if (mgfDigest != KMType.DIGEST_NONE) {
+            builder.mgfDigest(new byte[] {mgfDigest});
+        }
+        return builder.build();
+    }
+
+    /**
+     * Generates an RSA key without attestation and validates the response.
+     *
+     * <p>This helper constructs a {@code GENERATE_KEY} APDU with a comprehensive set of
+     * authorizations, including all supported block modes, paddings, and purposes. It transmits the
+     * command to the applet and asserts that the operation completes successfully.
+     *
+     * @param keySizeBits The bit length of the RSA key (e.g., 2048).
+     * @param appId The application ID to bind to the key.
+     * @param appData The application data to bind to the key.
+     * @param unlockedDeviceRequired {@code true} if the key should be restricted to an unlocked
+     *     device state.
+     * @return A handle to a {@code KMArray} containing the generated key blob.
+     */
+    public short generateRsaKeyNoAttestKey(
+            short keySizeBits, byte[] appId, byte[] appData, boolean unlockedDeviceRequired) {
+        KMKeyParametersBuilder builder =
+                new KMKeyParametersBuilder()
+                        .padding(
+                                new byte[] {
+                                    KMType.PADDING_NONE,
+                                    KMType.RSA_OAEP,
+                                    KMType.RSA_PKCS1_1_5_ENCRYPT,
+                                    KMType.RSA_PSS,
+                                    KMType.RSA_PKCS1_1_5_SIGN
+                                })
+                        .digest(new byte[] {KMType.DIGEST_NONE, KMType.SHA2_256})
+                        .keySize(keySizeBits)
+                        .purpose(
+                                new byte[] {
+                                    KMType.ENCRYPT, KMType.DECRYPT, KMType.SIGN, KMType.VERIFY
+                                })
+                        .noAuthRequired()
+                        .algorithm(KMType.RSA)
+                        .publicExponent(65537L)
+                        .setDefaultValidity();
+        if (appId != null) {
+            builder.applicationId(appId);
+        }
+        if (appData != null) {
+            builder.applicationData(appData);
+        }
+        if (unlockedDeviceRequired) {
+            builder.unlockedDeviceRequired();
+        }
+        short keyParams = builder.build();
+
+        return generateKey(keyParams);
+    }
+
     /**
      * This function prepares a generate key APDU command, send it to the applet, parses and
      * validates the output response. It creates a key with all possible values for block mode,
@@ -292,16 +401,48 @@ public class KMBaseFunctionalTest {
         }
         short keyParams = builder.build();
 
+        return generateKey(keyParams);
+    }
+
+    /**
+     * Generates a key with the specified parameters.
+     *
+     * @param keyParams CBOR encoded key parameters.
+     * @return Returns a handle to the KMArray instance.
+     */
+    public short generateKey(short keyParams) {
         short emptyBlob = KMByteBlob.instance((short) 0);
         short emptyKeyParams = new KMKeyParametersBuilder().build();
+        return generateKey(keyParams, emptyBlob, emptyKeyParams, emptyBlob);
+    }
+
+    /**
+     * Generates a key with the specified attestation parameters.
+     *
+     * @param keyParams CBOR encoded key parameters.
+     * @param attKeyBlob The attestation key blob.
+     * @param attKeyParams The attestation key parameters.
+     * @param attKeyIssuer The issuer subject.
+     * @return Returns a handle to the KMArray instance.
+     */
+    public short generateKey(
+            short keyParams, short attKeyBlob, short attKeyParams, short attKeyIssuer) {
         CommandAPDU apdu =
                 encodeCommandAPDU(
-                        new short[] {keyParams, emptyBlob, emptyKeyParams, emptyBlob},
+                        new short[] {keyParams, attKeyBlob, attKeyParams, attKeyIssuer},
                         INS_GENERATE_KEY_CMD);
         ResponseAPDU response = mSimulator.transmitCommand(apdu);
-        assertEquals(0x9000, response.getSW());
+        assertEquals(SW_NO_ERROR, response.getSW());
         byte[] respBuf = response.getBytes();
-        KMTestUtils.assertCborArrayLength("GenerateKey", respBuf, 4 /* expectedResponseArrayLen */);
+        short actualLen =
+                KMTestUtils.readMajorTypeWithPayloadLength(
+                        respBuf, (short) (KMTestUtils.CBOR_ARRAY_MAJOR_TYPE & 0x00FF));
+        if (actualLen == 1) {
+            short ret = decodeResponse(new short[] {KMInteger.exp()}, respBuf);
+            short err = KMInteger.cast(KMArray.cast(ret).get((short) 0)).getShort();
+            fail("GenerateKey failed with error code: " + err);
+        }
+        assertEquals(4, actualLen);
         // Response = [
         //     uint,                ; ErrorCode
         //     bstr,                ; KeyBlob
@@ -324,6 +465,150 @@ public class KMBaseFunctionalTest {
     }
 
     /**
+     * Attempts to generate a key and expects an error response.
+     *
+     * @param keyParams CBOR encoded key parameters.
+     * @return The error code returned by the applet.
+     */
+    public short generateKeyError(short keyParams) {
+        short emptyBlob = KMByteBlob.instance((short) 0);
+        short emptyKeyParams = new KMKeyParametersBuilder().build();
+        return generateKeyError(keyParams, emptyBlob, emptyKeyParams, emptyBlob);
+    }
+
+    /**
+     * Attempts to generate a key with attestation parameters and expects an error response.
+     *
+     * @param keyParams CBOR encoded key parameters.
+     * @param attKeyBlob The attestation key blob.
+     * @param attKeyParams The attestation key parameters.
+     * @param attKeyIssuer The issuer subject.
+     * @return The error code returned by the applet.
+     */
+    public short generateKeyError(
+            short keyParams, short attKeyBlob, short attKeyParams, short attKeyIssuer) {
+        CommandAPDU apdu =
+                encodeCommandAPDU(
+                        new short[] {keyParams, attKeyBlob, attKeyParams, attKeyIssuer},
+                        INS_GENERATE_KEY_CMD);
+        ResponseAPDU response = mSimulator.transmitCommand(apdu);
+        assertEquals(SW_NO_ERROR, response.getSW());
+        byte[] respBuf = response.getBytes();
+        KMTestUtils.assertCborArrayLength(
+                "GenerateKeyError", respBuf, 1 /* expectedResponseArrayLen */);
+        short ret = decodeResponse(new short[] {KMInteger.exp()}, respBuf);
+        return KMInteger.cast(KMArray.cast(ret).get((short) 0)).getShort();
+    }
+
+    /**
+     * Imports a key with the specified parameters.
+     *
+     * @param keyParams CBOR encoded key parameters.
+     * @param keyFormat The format of the key to import.
+     * @param keyBlob The key material.
+     * @return Returns a handle to the KMArray instance.
+     */
+    public short importKey(short keyParams, short keyFormat, short keyBlob) {
+        short emptyBlob = KMByteBlob.instance((short) 0);
+        short emptyKeyParams = new KMKeyParametersBuilder().build();
+        return importKey(keyParams, keyFormat, keyBlob, emptyBlob, emptyKeyParams, emptyBlob);
+    }
+
+    /**
+     * Imports a key with the specified attestation parameters.
+     *
+     * @param keyParams CBOR encoded key parameters.
+     * @param keyFormat The format of the key to import.
+     * @param keyBlob The key material.
+     * @param attKeyBlob The attestation key blob.
+     * @param attKeyParams The attestation key parameters.
+     * @param attKeyIssuer The issuer subject.
+     * @return Returns a handle to the KMArray instance.
+     */
+    public short importKey(
+            short keyParams,
+            short keyFormat,
+            short keyBlob,
+            short attKeyBlob,
+            short attKeyParams,
+            short attKeyIssuer) {
+        CommandAPDU apdu =
+                encodeCommandAPDU(
+                        new short[] {
+                            keyParams, keyFormat, keyBlob, attKeyBlob, attKeyParams, attKeyIssuer
+                        },
+                        INS_IMPORT_KEY_CMD);
+        ResponseAPDU response = mSimulator.transmitCommand(apdu);
+        assertEquals(SW_NO_ERROR, response.getSW());
+        byte[] respBuf = response.getBytes();
+        short actualLen =
+                KMTestUtils.readMajorTypeWithPayloadLength(
+                        respBuf, (short) (KMTestUtils.CBOR_ARRAY_MAJOR_TYPE & 0x00FF));
+        if (actualLen == 1) {
+            short ret = decodeResponse(new short[] {KMInteger.exp()}, respBuf);
+            short err = KMInteger.cast(KMArray.cast(ret).get((short) 0)).getShort();
+            fail("ImportKey failed with error code: " + err);
+        }
+        assertEquals(4, actualLen);
+        short byteBlobExp = KMByteBlob.exp();
+        short certExp = KMArray.exp(byteBlobExp);
+        short keyCharacteristicsExp = KMKeyCharacteristics.exp();
+        short ret =
+                decodeResponse(
+                        new short[] {KMInteger.exp(), byteBlobExp, keyCharacteristicsExp, certExp},
+                        respBuf);
+        assertEquals(KMError.OK, KMInteger.cast(KMArray.cast(ret).get((short) 0)).getShort());
+        return ret;
+    }
+
+    /**
+     * Attempts to import a key and expects an error response.
+     *
+     * @param keyParams CBOR encoded key parameters.
+     * @param keyFormat The format of the key to import.
+     * @param keyBlob The key material.
+     * @return The error code returned by the applet.
+     */
+    public short importKeyError(short keyParams, short keyFormat, short keyBlob) {
+        short emptyBlob = KMByteBlob.instance((short) 0);
+        short emptyKeyParams = new KMKeyParametersBuilder().build();
+        return importKeyError(keyParams, keyFormat, keyBlob, emptyBlob, emptyKeyParams, emptyBlob);
+    }
+
+    /**
+     * Attempts to import a key with attestation parameters and expects an error response.
+     *
+     * @param keyParams CBOR encoded key parameters.
+     * @param keyFormat The format of the key to import.
+     * @param keyBlob The key material.
+     * @param attKeyBlob The attestation key blob.
+     * @param attKeyParams The attestation key parameters.
+     * @param attKeyIssuer The issuer subject.
+     * @return The error code returned by the applet.
+     */
+    public short importKeyError(
+            short keyParams,
+            short keyFormat,
+            short keyBlob,
+            short attKeyBlob,
+            short attKeyParams,
+            short attKeyIssuer) {
+        CommandAPDU apdu =
+                encodeCommandAPDU(
+                        new short[] {
+                            keyParams, keyFormat, keyBlob, attKeyBlob, attKeyParams, attKeyIssuer
+                        },
+                        INS_IMPORT_KEY_CMD);
+        ResponseAPDU response = mSimulator.transmitCommand(apdu);
+        assertEquals(SW_NO_ERROR, response.getSW());
+        byte[] respBuf = response.getBytes();
+        KMTestUtils.assertCborArrayLength(
+                "ImportKeyError", respBuf, 1 /* expectedResponseArrayLen */);
+        short ret = decodeResponse(new short[] {KMInteger.exp()}, respBuf);
+        return KMInteger.cast(KMArray.cast(ret).get((short) 0)).getShort();
+    }
+
+    /**
      * Decodes a CBOR-encoded response and validates its structure against a predefined schema.
      *
      * <p>This method initializes a template array based on the expected {@code KMTypes} and
@@ -335,7 +620,7 @@ public class KMBaseFunctionalTest {
      * @param response The raw CBOR-encoded response buffer from the applet.
      * @return A handle to a {@code KMArray} instance containing the decoded response data.
      */
-    private short decodeResponse(short[] expectedKMTypesInOrder, byte[] response) {
+    protected short decodeResponse(short[] expectedKMTypesInOrder, byte[] response) {
         short inst = createKMArray(expectedKMTypesInOrder);
         return mDecoder.decode(inst, response, (short) 0, (short) response.length);
     }
@@ -352,7 +637,7 @@ public class KMBaseFunctionalTest {
      * @param cmd The instruction byte (INS) for the resulting APDU command.
      * @return An instance of {@code CommandAPDU} containing the encoded CBOR payload.
      */
-    private CommandAPDU encodeCommandAPDU(short[] requestParameters, byte cmd) {
+    protected CommandAPDU encodeCommandAPDU(short[] requestParameters, byte cmd) {
         short inst = createKMArray(requestParameters);
         return KMTestUtils.encodeApdu(mEncoder, cmd, mP1, inst);
     }
@@ -390,7 +675,6 @@ public class KMBaseFunctionalTest {
      *     (e.g., padding, digest, block mode).
      * @return A {@code BeginResult} object encapsulating the operation handle and output
      *     parameters.
-     * @throws AssertionFailedError if the applet returns a non-zero error code.
      */
     public BeginResult executeBeginSuccess(byte keyPurpose, short keyBlob, short keyParams) {
         // Prepare Begin request
@@ -401,7 +685,7 @@ public class KMBaseFunctionalTest {
                         new short[] {purpose, keyBlob, keyParams, hwToken},
                         INS_BEGIN_OPERATION_CMD);
         ResponseAPDU response = mSimulator.transmitCommand(apdu);
-        assertEquals(0x9000, response.getSW());
+        assertEquals(SW_NO_ERROR, response.getSW());
         byte[] respBuf = response.getBytes();
         KMTestUtils.assertCborArrayLength("Begin", respBuf, 5 /* expectedResponseArrayLen */);
         short outParams = KMKeyParameters.expAny();
@@ -454,7 +738,6 @@ public class KMBaseFunctionalTest {
      * @param offset The starting position within the {@code message} buffer.
      * @param len The number of bytes from the {@code message} buffer to process.
      * @return An {@code OperationResult} containing the processed data and error code.
-     * @throws AssertionFailedError if the applet returns a non-zero error code.
      */
     public OperationResult executeUpdateSuccess(
             byte[] opHandleBytes, byte[] message, short offset, short len) {
@@ -468,7 +751,7 @@ public class KMBaseFunctionalTest {
                         INS_UPDATE_OPERATION_CMD);
 
         ResponseAPDU response = mSimulator.transmitCommand(apdu);
-        assertEquals(0x9000, response.getSW());
+        assertEquals(SW_NO_ERROR, response.getSW());
         byte[] respBuf = response.getBytes();
         KMTestUtils.assertCborArrayLength("Update", respBuf, 2 /* expectedResponseArrayLen */);
         // Response = [
@@ -501,20 +784,29 @@ public class KMBaseFunctionalTest {
      * ciphertext blocks, decrypted plaintext, or the generated signature—is captured within the
      * {@code OperationResult}.
      *
+     * <p>This method should be used if the signature must be verified for HMAC verification
+     * operations.
+     *
      * @param opHandleBytes The operation handle returned by a previous {@code begin} call.
      * @param message The final buffer of data to be processed.
      * @param offset The starting position within the {@code message} buffer.
-     * @param len The number of bytes in the final segment.
+     * @param len The number of bytes from the {@code message} buffer to process.
+     * @param signature The signature to be verified.
      * @return An {@code OperationResult} containing the final processed output and status.
-     * @throws AssertionFailedError if the applet returns a non-zero error code.
      */
-    public OperationResult finish(byte[] opHandleBytes, byte[] message, short offset, short len) {
+    public OperationResult finish(
+            byte[] opHandleBytes, byte[] message, short offset, short len, byte[] signature) {
         short hwToken = KMHardwareAuthToken.instance();
         short verToken = KMVerificationToken.instance();
         short confToken = KMByteBlob.instance((short) 0);
         short operationHandle = KMInteger.uint_64(opHandleBytes, (short) 0);
         short data = KMByteBlob.instance(message, offset, len);
-        short signatureTag = KMByteBlob.instance((short) 0);
+        short signatureTag;
+        if (signature != null) {
+            signatureTag = KMByteBlob.instance(signature, (short) 0, (short) signature.length);
+        } else {
+            signatureTag = KMByteBlob.instance((short) 0);
+        }
         CommandAPDU apdu =
                 encodeCommandAPDU(
                         new short[] {
@@ -522,7 +814,7 @@ public class KMBaseFunctionalTest {
                         },
                         INS_FINISH_OPERATION_CMD);
         ResponseAPDU response = mSimulator.transmitCommand(apdu);
-        assertEquals(0x9000, response.getSW());
+        assertEquals(SW_NO_ERROR, response.getSW());
         byte[] respBuf = response.getBytes();
         short respArrLen =
                 KMTestUtils.readMajorTypeWithPayloadLength(
@@ -565,20 +857,59 @@ public class KMBaseFunctionalTest {
     }
 
     /**
+     * Finalizes a KeyMint operation and returns the result.
+     *
+     * <p>This method constructs the {@code finish} APDU request using the provided operation handle
+     * and the final segment of input data. The resulting final output—such as the remaining
+     * ciphertext blocks, decrypted plaintext, or the generated signature—is captured within the
+     * {@code OperationResult}.
+     *
+     * @param opHandleBytes The operation handle returned by a previous {@code begin} call.
+     * @param message The final buffer of data to be processed.
+     * @param offset The starting position within the {@code message} buffer.
+     * @param len The number of bytes from the {@code message} buffer to process.
+     * @return An {@code OperationResult} containing the final processed output and status.
+     */
+    public OperationResult finish(byte[] opHandleBytes, byte[] message, short offset, short len) {
+        return finish(opHandleBytes, message, offset, len, null);
+    }
+
+    /**
+     * Finalizes a KeyMint operation and validates that the response is successful.
+     *
+     * <p>This method should be used if the signature must be verified for HMAC verification
+     * operations.
+     *
+     * @param opHandleBytes The operation handle returned by a previous {@code begin} call.
+     * @param message The final buffer of data to be processed.
+     * @param offset The starting position within the {@code message} buffer.
+     * @param len The number of bytes from the {@code message} buffer to process.
+     * @param signature The signature to be verified.
+     * @return An {@code OperationResult} containing the final processed output and status.
+     */
+    public OperationResult executeFinishSuccess(
+            byte[] opHandleBytes, byte[] message, short offset, short len, byte[] signature) {
+        OperationResult result = finish(opHandleBytes, message, offset, len, signature);
+        assertEquals(KMError.OK, result.errorCode);
+        return result;
+    }
+
+    /**
      * Finalizes a KeyMint operation and validates that the response is successful.
      *
      * @param opHandleBytes The operation handle returned by a previous {@code begin} call.
      * @param message The final buffer of data to be processed.
      * @param offset The starting position within the {@code message} buffer.
-     * @param len The number of bytes in the final segment.
+     * @param len The number of bytes from the {@code message} buffer to process.
      * @return An {@code OperationResult} containing the final processed output and status.
-     * @throws AssertionFailedError if the applet returns a non-zero error code.
      */
     public OperationResult executeFinishSuccess(
             byte[] opHandleBytes, byte[] message, short offset, short len) {
-        OperationResult result = finish(opHandleBytes, message, offset, len);
-        assertEquals(KMError.OK, result.errorCode);
-        return result;
+        return executeFinishSuccess(opHandleBytes, message, offset, len, null);
+    }
+
+    protected short byteBlob(byte[] data) {
+        return KMByteBlob.instance(data, (short) 0, (short) data.length);
     }
 
     /**
